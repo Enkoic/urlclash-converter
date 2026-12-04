@@ -1,0 +1,215 @@
+name: Build Paseo 2GB iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - ios-2gb
+    tags:
+      - "ios-*"
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "iPhone Home Screen App Name"
+        required: false
+        default: "Paseo 2G"
+        type: string
+      bundle_id:
+        description: "iOS Bundle Identifier (use sh.paseo.unlocked to coexist with App Store Paseo)"
+        required: false
+        default: "sh.paseo.unlocked"
+        type: string
+      ota_revision:
+        description: "OTA build revision within the same Paseo version"
+        required: false
+        default: "1"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-unsigned-ipa:
+    name: Build Unsigned iOS IPA (2GB + In-App OTA)
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      APP_VARIANT: production
+      PASEO_IOS_SIDELOAD: "1"
+      PASEO_IOS_APP_NAME: ${{ inputs.app_name || 'Paseo 2G' }}
+      PASEO_IOS_BUNDLE_ID: ${{ inputs.bundle_id || 'sh.paseo.unlocked' }}
+      PASEO_IOS_OTA_REVISION: ${{ inputs.ota_revision || '1' }}
+      CI: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app | grep -v -i beta | sort -V | tail -n 1 || ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Using Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install JS dependencies
+        shell: bash
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build workspace dependencies
+        shell: bash
+        run: npm run build:app-deps
+
+      - name: Generate native iOS project (Expo Prebuild)
+        working-directory: packages/app
+        shell: bash
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Install CocoaPods
+        working-directory: packages/app/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          pod install --repo-update
+
+      - name: Compile Release iOS .app (Unsigned for Sideloading)
+        working-directory: packages/app/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT="$(ls -d *.xcodeproj | head -n 1)"
+          SCHEME="$(xcodebuild -project "$PROJECT" -list -json | jq -r '.project.schemes[0]')"
+          WORKSPACE="$(ls -d *.xcworkspace | head -n 1)"
+          echo "Building workspace=$WORKSPACE project=$PROJECT scheme=$SCHEME"
+
+          LOG_FILE="$RUNNER_TEMP/xcodebuild.log"
+          if ! xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/ios-derived" \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build > "$LOG_FILE" 2>&1; then
+            set +o pipefail
+            ERR_SUMMARY="$(grep -E 'error:|fatal error:|Error:' "$LOG_FILE" | tail -n 8 | tr '\r\n' '  ' | cut -c1-800)"
+            echo "::error title=xcodebuild::${ERR_SUMMARY:-xcodebuild failed}"
+            tail -n 250 "$LOG_FILE"
+            exit 1
+          fi
+          tail -n 30 "$LOG_FILE"
+
+      - name: Package Payload into .ipa
+        id: package_ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(node -p "require('./packages/app/package.json').version")"
+          OTA_REV="${PASEO_IOS_OTA_REVISION:-1}"
+          cd packages/app/ios
+          PROJECT="$(ls -d *.xcodeproj | head -n 1)"
+          SCHEME="$(xcodebuild -project "$PROJECT" -list -json | jq -r '.project.schemes[0]')"
+          APP_PATH="$RUNNER_TEMP/ios-derived/Build/Products/Release-iphoneos/${SCHEME}.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH="$(find "$RUNNER_TEMP/ios-derived/Build/Products/Release-iphoneos" -maxdepth 1 -type d -name "*.app" | head -n 1)"
+          fi
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built .app bundle not found!"
+            ls -la "$RUNNER_TEMP/ios-derived/Build/Products" "$RUNNER_TEMP/ios-derived/Build/Products/Release-iphoneos" || true
+            exit 1
+          fi
+          echo "Found app bundle: $APP_PATH (version=$APP_VERSION, otaRevision=$OTA_REV)"
+
+          rm -f "$APP_PATH/archived-expanded-entitlements.xcent" || true
+
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/"
+
+          IPA_NAME="Paseo-v${APP_VERSION}-2GB-ios-unsigned.ipa"
+          IPA_PATH="$RUNNER_TEMP/$IPA_NAME"
+          LATEST_IPA_PATH="$RUNNER_TEMP/Paseo-2GB-ios-unsigned-latest.ipa"
+          META_PATH="$RUNNER_TEMP/paseo-2gb-release.json"
+          (
+            cd "$STAGE_DIR"
+            zip -qry "$IPA_PATH" Payload
+          )
+          cp "$IPA_PATH" "$LATEST_IPA_PATH"
+          SHA256="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          jq -n \
+            --arg version "$APP_VERSION" \
+            --argjson otaRevision "$OTA_REV" \
+            --arg sha256 "$SHA256" \
+            --arg builtAt "$BUILT_AT" \
+            --arg ipaName "$IPA_NAME" \
+            '{version: $version, otaRevision: $otaRevision, sha256: $sha256, builtAt: $builtAt, ipaName: $ipaName}' \
+            > "$META_PATH"
+
+          ls -lh "$IPA_PATH" "$LATEST_IPA_PATH" "$META_PATH"
+          cat "$META_PATH"
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "latest_ipa_path=$LATEST_IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "meta_path=$META_PATH" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload .ipa to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Paseo-v${{ steps.package_ipa.outputs.app_version }}-2GB-ios-unsigned-ipa
+          path: |
+            ${{ steps.package_ipa.outputs.ipa_path }}
+            ${{ steps.package_ipa.outputs.meta_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish .ipa to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REL_TAG="ios-2gb-latest"
+          VER="${{ steps.package_ipa.outputs.app_version }}"
+          TITLE="Paseo v${VER} (2GB + In-App OTA Edition)"
+          NOTES="Unsigned iOS IPA (v${VER}) with 2 GB disk-streaming upload & download unlocked and in-app one-tap OTA updater."
+          if ! gh release view "$REL_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$REL_TAG" \
+              "${{ steps.package_ipa.outputs.ipa_path }}" \
+              "${{ steps.package_ipa.outputs.latest_ipa_path }}" \
+              "${{ steps.package_ipa.outputs.meta_path }}" \
+              --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          else
+            gh release upload "$REL_TAG" \
+              "${{ steps.package_ipa.outputs.ipa_path }}" \
+              "${{ steps.package_ipa.outputs.latest_ipa_path }}" \
+              "${{ steps.package_ipa.outputs.meta_path }}" \
+              --clobber \
+              --repo "${{ github.repository }}"
+            gh release edit "$REL_TAG" \
+              --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
